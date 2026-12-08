@@ -405,11 +405,43 @@ enum ProtocolTests {
         node.cipher = "aes-128-gcm"
         try fails("VLESS encryption other than none") { try node.validate() }
         node.cipher = nil; node.flow = "xtls-rprx-vision"
-        try fails("VLESS vision flow not yet supported") { try node.validate() }
+        try node.validate()
+        node.flow = "xtls-rprx-direct"
+        try fails("VLESS unsupported flow") { try node.validate() }
+        node.flow = "xtls-rprx-vision"
+        node.network = "tcp"
+        node.serverName = "example.com"
+        node.realityPublicKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        node.realityShortId = "0123456789abcdef"
+        try node.validate()
+        let realityPlan = try TransportPlan.make(for: node, datagramSocket: false)
+        try check(realityPlan == TransportPlan(dial: .tcp,
+                                               security: .reality(serverName: "example.com",
+                                                                  publicKey: try node.decodedRealityPublicKey(),
+                                                                  shortId: try node.decodedRealityShortId()),
+                                               framing: .raw), "VLESS REALITY plan")
+        node.realityPublicKey = "too-short"
+        try fails("VLESS invalid REALITY public key") { try node.validate() }
+        node.realityPublicKey = nil; node.realityShortId = nil
         node.flow = nil; node.uuid = "bad"
         try fails("VLESS invalid UUID in node") { try node.validate() }
         node.uuid = user; node.network = "grpc"
         try fails("VLESS gRPC transport") { try node.validate() }
+
+        // Vision framing round-trip (client write -> server decode, and server direct signal)
+        let visionSession = try VLESSSession(uuid: user, destinationHost: "example.com", destinationPort: 443,
+                                             udp: false, flow: "xtls-rprx-vision")
+        let vReq = try visionSession.requestHeader()
+        try check(vReq[0] == 0 && vReq[17] == 18, "VLESS Vision addons length is 18")
+        let vEncoded = try visionSession.encode(Data("hello".utf8))
+        try check(vEncoded.count == 1 && vEncoded[0].prefix(16) == vReq.subdata(in: 1..<17) && vEncoded[0][16] == 0x01,
+                  "VLESS Vision first write carries UUID + CommandPaddingEnd")
+        let vNext = try visionSession.encode(Data("world".utf8))
+        try check(vNext == [Data("world".utf8)], "VLESS Vision subsequent writes are raw")
+        let serverDirect = Data([0x00, 0x00]) + vReq.subdata(in: 1..<17) + Data([0x02, 0x00, 0x02, 0x00, 0x03]) + Data("ok".utf8) + Data([1, 2, 3])
+        try check(try visionSession.decode(serverDirect) == [Data("ok".utf8)], "VLESS Vision decodes server direct block")
+        try check(visionSession.consumeDirectReadRequest() == true, "VLESS Vision requests direct read on 0x02")
+        try check(visionSession.consumeDirectReadRequest() == false, "VLESS Vision direct read request is consumed once")
     }
 
     private static func streamCoalescing() throws {
