@@ -42,6 +42,10 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
     public var realityShortId: String?
     /// Optional TLS client fingerprint label from Clash subscriptions (e.g. chrome).
     public var clientFingerprint: String?
+    /// SOCKS5 / HTTP proxy username. Empty means no authentication.
+    public var username: String?
+    /// gRPC service name. The request path is `/<serviceName>/Tun`.
+    public var serviceName: String?
 
     public init(id: String, name: String, type: String, server: String, port: UInt16,
                 cipher: String? = nil, password: String? = nil, uuid: String? = nil,
@@ -49,7 +53,7 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
                 skipCertVerify: Bool? = nil, network: String? = nil,
                 wsPath: String? = nil, wsHost: String? = nil, udp: Bool? = nil, flow: String? = nil,
                 realityPublicKey: String? = nil, realityShortId: String? = nil,
-                clientFingerprint: String? = nil) {
+                clientFingerprint: String? = nil, username: String? = nil, serviceName: String? = nil) {
         self.id = id; self.name = name; self.type = type; self.server = server; self.port = port
         self.cipher = cipher; self.password = password; self.uuid = uuid; self.alterId = alterId
         self.tls = tls; self.serverName = serverName; self.skipCertVerify = skipCertVerify
@@ -58,11 +62,24 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
         self.realityPublicKey = realityPublicKey
         self.realityShortId = realityShortId
         self.clientFingerprint = clientFingerprint
+        self.username = username
+        self.serviceName = serviceName
     }
 
     /// Trojan defaults to TLS, so subscriptions often leave `tls` unset for it; an explicit
     /// `tls: false` selects plaintext for servers behind a TLS-terminating proxy or on loopback.
-    var usesTLS: Bool { tls ?? (type.lowercased() == "trojan" || isReality) }
+    var usesTLS: Bool {
+        if isReality { return true }
+        if let tls { return tls }
+        switch type.lowercased() {
+        case "trojan", "anytls", "hysteria2", "hy2", "tuic", "https": return true
+        default: return false
+        }
+    }
+
+    var isQUIC: Bool {
+        ["hysteria2", "hy2", "tuic"].contains(type.lowercased())
+    }
 
     var isReality: Bool {
         !(realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -110,8 +127,13 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
         }
         switch type.lowercased() {
         case "ss", "shadowsocks":
-            guard ShadowsocksCipher(name: cipher) != nil, password != nil else {
-                throw ProxyError.unsupported("Shadowsocks requires a password and one of aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305")
+            let classic = ShadowsocksCipher(name: cipher) != nil
+            let edition2022 = Shadowsocks2022Method(name: cipher) != nil
+            guard classic || edition2022, password != nil else {
+                throw ProxyError.unsupported("Shadowsocks requires a password and a supported AEAD or 2022 cipher")
+            }
+            if let method = Shadowsocks2022Method(name: cipher) {
+                _ = try Shadowsocks2022Key.decode(password ?? "", size: method.keySize)
             }
             guard ["tcp", "ws"].contains((network ?? "tcp").lowercased()) else {
                 throw ProxyError.unsupported("Shadowsocks requires TCP or WebSocket transport")
@@ -126,8 +148,8 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
             guard VMessSecurity(name: cipher) != nil else {
                 throw ProxyError.unsupported("This VMess implementation supports auto, aes-128-gcm and chacha20-poly1305")
             }
-            guard ["tcp", "ws"].contains((network ?? "tcp").lowercased()) else {
-                throw ProxyError.unsupported("VMess requires TCP or WebSocket transport")
+            guard ["tcp", "ws", "grpc", "gun"].contains((network ?? "tcp").lowercased()) else {
+                throw ProxyError.unsupported("VMess requires TCP, WebSocket or gRPC transport")
             }
         case "vless":
             guard UUID(uuidString: uuid ?? "") != nil else {
@@ -148,15 +170,35 @@ public struct ProxyNode: Codable, Hashable, Identifiable, Sendable {
                     throw ProxyError.configuration("REALITY requires a servername (SNI)")
                 }
             }
-            guard ["tcp", "ws"].contains((network ?? "tcp").lowercased()) else {
-                throw ProxyError.unsupported("VLESS requires TCP or WebSocket transport")
+            guard ["tcp", "ws", "grpc", "gun"].contains((network ?? "tcp").lowercased()) else {
+                throw ProxyError.unsupported("VLESS requires TCP, WebSocket or gRPC transport")
             }
         case "trojan":
             guard let password, !password.isEmpty else {
                 throw ProxyError.configuration("Trojan requires a non-empty password")
             }
-            guard ["tcp", "ws"].contains((network ?? "tcp").lowercased()) else {
-                throw ProxyError.unsupported("Trojan requires TCP or WebSocket transport")
+            guard ["tcp", "ws", "grpc", "gun"].contains((network ?? "tcp").lowercased()) else {
+                throw ProxyError.unsupported("Trojan requires TCP, WebSocket or gRPC transport")
+            }
+        case "socks", "socks5":
+            break
+        case "http", "https":
+            break
+        case "anytls":
+            guard let password, !password.isEmpty else {
+                throw ProxyError.configuration("AnyTLS requires a non-empty password")
+            }
+        case "snell":
+            guard let password, !password.isEmpty else {
+                throw ProxyError.configuration("Snell requires a non-empty PSK")
+            }
+        case "hysteria2", "hy2":
+            guard let password, !password.isEmpty else {
+                throw ProxyError.configuration("Hysteria2 requires an auth password")
+            }
+        case "tuic":
+            guard UUID(uuidString: uuid ?? "") != nil, let password, !password.isEmpty else {
+                throw ProxyError.configuration("TUIC requires a UUID and password")
             }
         default: throw ProxyError.unsupported("Unsupported proxy protocol")
         }

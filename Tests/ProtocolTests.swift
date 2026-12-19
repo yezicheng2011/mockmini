@@ -30,6 +30,8 @@ enum ProtocolTests {
         try websocketFrames()
         try configurationValidation()
         try transportPlans()
+        try addedProtocols()
+        try shareLinks()
         #if canImport(Network)
         try endpointResolver()
         #endif
@@ -140,7 +142,7 @@ enum ProtocolTests {
                                  cipher: spelling, password: "secret")
             try node.validate()
         }
-        for spelling in ["rc4-md5", "aes-256-cfb", "2022-blake3-aes-128-gcm", "none", ""] {
+        for spelling in ["rc4-md5", "aes-256-cfb", "2022-blake3-chacha20-poly1305", "none", ""] {
             let node = ProxyNode(id: "ss", name: "SS", type: "ss", server: "example.com", port: 8388,
                                  cipher: spelling, password: "secret")
             try fails("Unsupported Shadowsocks cipher \(spelling)") { try node.validate() }
@@ -425,8 +427,10 @@ enum ProtocolTests {
         node.realityPublicKey = nil; node.realityShortId = nil
         node.flow = nil; node.uuid = "bad"
         try fails("VLESS invalid UUID in node") { try node.validate() }
-        node.uuid = user; node.network = "grpc"
-        try fails("VLESS gRPC transport") { try node.validate() }
+        node.uuid = user; node.network = "grpc"; node.serviceName = "GunService"
+        try node.validate()
+        try check(try TransportPlan.make(for: node, datagramSocket: false).framing == .grpc(service: "GunService", authority: "example.com"),
+                  "VLESS gRPC plan")
 
         // Vision framing round-trip (client write -> server decode, and server direct signal)
         let visionSession = try VLESSSession(uuid: user, destinationHost: "example.com", destinationPort: 443,
@@ -595,8 +599,10 @@ enum ProtocolTests {
         try fails("Shadowsocks gRPC transport") { try ss.validate() }
         trojan.network = "ws"; trojan.wsPath = "/trojan"
         try trojan.validate()
-        trojan.network = "grpc"
-        try fails("Trojan gRPC transport") { try trojan.validate() }
+        trojan.network = "grpc"; trojan.wsPath = nil; trojan.serviceName = "GunService"
+        try trojan.validate()
+        try check(try TransportPlan.make(for: trojan, datagramSocket: false).framing == .grpc(service: "GunService", authority: "example.com"),
+                  "Trojan gRPC plan")
         trojan.network = nil; trojan.tls = false
         try trojan.validate()
         try check(!trojan.usesTLS, "Trojan accepts an explicit tls=false")
@@ -644,6 +650,113 @@ enum ProtocolTests {
         try fails("WebSocket path without leading slash") { _ = try TransportPlan.make(for: vmess, datagramSocket: false) }
         vmess.wsPath = "/ray"; vmess.skipCertVerify = true
         try fails("Plan refuses insecure TLS") { _ = try TransportPlan.make(for: vmess, datagramSocket: false) }
+    }
+
+    private static func addedProtocols() throws {
+        try check(BLAKE3.hash(Data()) == hex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"), "BLAKE3 empty")
+        try check(BLAKE3.hash(Data("abc".utf8)) == hex("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"), "BLAKE3 abc")
+        let psk = Data(repeating: 7, count: 16)
+        let salt = Data((0..<16).map(UInt8.init))
+        try check(Shadowsocks2022Key.subkey(psk: psk, salt: salt).count == 32, "SS2022 subkey length")
+        let key2022 = Data(base64Encoded: "AAAAAAAAAAAAAAAAAAAAAA==")!
+        let ss2022 = ProxyNode(id: "ss22", name: "SS22", type: "ss", server: "example.com", port: 8388,
+                               cipher: "2022-blake3-aes-128-gcm", password: key2022.base64EncodedString(), udp: true)
+        try ss2022.validate()
+        let session = try Shadowsocks2022Session(password: key2022.base64EncodedString(), method: .aes128,
+                                                 destinationHost: "example.com", destinationPort: 443, udp: false)
+        let header = try session.requestHeader()
+        try check(header.count > 16 + 16, "SS2022 request carries salt and sealed header")
+        try fails("SS2022 short password") {
+            _ = try Shadowsocks2022Key.decode("c2hvcnQ=", size: 16)
+        }
+
+        let socks = try SOCKS5Session(destinationHost: "example.com", destinationPort: 443,
+                                      username: nil, password: nil, udp: false)
+        let greeting = try socks.openingBytes()!
+        try check(greeting.prefix(3) == Data([0x05, 0x01, 0x00]), "SOCKS5 no-auth greeting")
+        var reply = Data([0x05, 0x00, 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1f, 0x90])
+        reply.append(Data("ok".utf8))
+        try check(try socks.decode(reply) == [Data("ok".utf8)], "SOCKS5 strips handshake and returns payload")
+
+        let http = try HTTPConnectSession(destinationHost: "example.com", destinationPort: 443,
+                                          username: "u", password: "p")
+        let connect = String(decoding: try http.openingBytes()!, as: UTF8.self)
+        try check(connect.hasPrefix("CONNECT example.com:443 HTTP/1.1"), "HTTP CONNECT request line")
+        try check(connect.contains("Proxy-Authorization: Basic"), "HTTP CONNECT basic auth")
+        let httpReply = Data("HTTP/1.1 200 Connection Established\r\n\r\nhello".utf8)
+        try check(try http.decode(httpReply) == [Data("hello".utf8)], "HTTP CONNECT returns bytes after headers")
+
+        let snellKey = try Argon2id.snellKey(psk: Data("password".utf8), salt: Data(repeating: 2, count: 16))
+        try check(snellKey == hex("e47e4f3158aeaf4f282457e3310f51dd"), "Snell Argon2id key")
+        let snell = try SnellSession(password: "password", destinationHost: "example.com", destinationPort: 443, udp: false)
+        let snellHeader = try snell.openingBytes()!
+        try check(snellHeader.count > 16, "Snell request starts with a salt")
+        try fails("Snell UDP") {
+            _ = try SnellSession(password: "password", destinationHost: "example.com", destinationPort: 53, udp: true)
+        }
+
+        let anytls = try AnyTLSSession(password: "secret", destinationHost: "example.com", destinationPort: 443, udp: false)
+        let anyHeader = try anytls.openingBytes()!
+        try check(anyHeader.prefix(32) == ProtocolCrypto.sha256(Data("secret".utf8)), "AnyTLS password hash")
+        try fails("AnyTLS UDP") {
+            _ = try AnyTLSSession(password: "secret", destinationHost: "example.com", destinationPort: 53, udp: true)
+        }
+
+        for node in [
+            ProxyNode(id: "s", name: "s", type: "socks5", server: "example.com", port: 1080),
+            ProxyNode(id: "h", name: "h", type: "http", server: "example.com", port: 8080),
+            ProxyNode(id: "a", name: "a", type: "anytls", server: "example.com", port: 443, password: "p"),
+            ProxyNode(id: "n", name: "n", type: "snell", server: "example.com", port: 443, password: "p"),
+            ProxyNode(id: "y", name: "y", type: "hysteria2", server: "example.com", port: 443, password: "p"),
+            ProxyNode(id: "t", name: "t", type: "tuic", server: "example.com", port: 443, password: "p", uuid: user),
+        ] {
+            try node.validate()
+        }
+        #if canImport(Network)
+        let gun = try GunWire.encode(Data("abc".utf8))
+        let gunDecoder = GunWire.Decoder()
+        try check(try gunDecoder.receive(gun) == [Data("abc".utf8)], "gRPC gun round trip")
+        let hy = try HysteriaSession(destinationHost: "example.com", destinationPort: 443, udp: false)
+        let hyOpen = try hy.openingBytes()!
+        try check(!hyOpen.isEmpty, "Hysteria TCP request")
+        let tuic = try TUICSession(destinationHost: "example.com", destinationPort: 443, udp: false)
+        let tuicOpen = try tuic.openingBytes()!
+        try check(tuicOpen.prefix(2) == Data([0x05, 0x01]), "TUIC connect command")
+        #endif
+    }
+
+    private static func shareLinks() throws {
+        let ss = try ShareLink.parseLine("ss://YWVzLTI1Ni1nY206c2VjcmV0@example.com:8388#Home")
+        try check(ss.type == "ss" && ss.cipher == "aes-256-gcm" && ss.password == "secret" && ss.server == "example.com" && ss.port == 8388 && ss.name == "Home",
+                  "SIP002 Shadowsocks link")
+        let vmessJSON = #"{"v":"2","ps":"V","add":"example.com","port":"443","id":"de305d54-75b4-431b-adb2-eb6b9e546014","aid":"0","net":"ws","path":"/v","host":"cdn.example","tls":"tls"}"#
+        let vmess = try ShareLink.parseLine("vmess://" + Data(vmessJSON.utf8).base64EncodedString())
+        try check(vmess.type == "vmess" && vmess.network == "ws" && vmess.tls == true && vmess.wsPath == "/v", "VMess share link")
+        let vless = try ShareLink.parseLine("vless://de305d54-75b4-431b-adb2-eb6b9e546014@example.com:443?security=tls&type=grpc&serviceName=Gun&sni=cdn.example#V")
+        try check(vless.network == "grpc" && vless.serviceName == "Gun" && vless.serverName == "cdn.example", "VLESS gRPC link")
+        let trojan = try ShareLink.parseLine("trojan://secret@example.com:443?type=ws&path=%2Ftrojan#T")
+        try check(trojan.password == "secret" && trojan.wsPath == "/trojan" && trojan.usesTLS, "Trojan link")
+        let hy2 = try ShareLink.parseLine("hy2://secret@example.com:443?sni=cdn.example#H")
+        try check(hy2.type == "hysteria2" && hy2.password == "secret", "Hysteria2 link")
+        let tuic = try ShareLink.parseLine("tuic://de305d54-75b4-431b-adb2-eb6b9e546014:secret@example.com:443#U")
+        try check(tuic.uuid == user && tuic.password == "secret", "TUIC link")
+        let socks = try ShareLink.parseLine("socks5://example.com:1080#S")
+        try check(socks.type == "socks5" && socks.port == 1080, "SOCKS5 link without credentials")
+        let batch = try ShareLink.parse("""
+        trojan://secret@example.com:443#T
+        socks5://127.0.0.1:1080
+        """)
+        try check(batch.count == 2, "plain subscription lines")
+        let clash = try ShareLink.parse("""
+        proxies:
+          - name: Office
+            type: ss
+            server: example.com
+            port: 8388
+            cipher: aes-256-gcm
+            password: secret
+        """)
+        try check(clash.count == 1 && clash[0].name == "Office" && clash[0].password == "secret", "Clash proxy list")
     }
 
     #if canImport(Network)

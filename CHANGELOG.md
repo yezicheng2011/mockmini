@@ -6,6 +6,16 @@ All notable changes to MockMini are recorded here. Versions follow
 ## [Unreleased]
 
 ### Protocols
+- Shadowsocks 2022 AES-128-GCM and AES-256-GCM, including UDP.
+- SOCKS5 and HTTP CONNECT clients, with optional username and password.
+- AnyTLS and Snell v3 TCP sessions.
+- Hysteria2 and TUIC v5 over QUIC.
+- gRPC gun transport for VMess, VLESS and Trojan.
+- Share-link and Clash proxy-list import for the protocols above.
+
+### Client
+- macOS app with node import, a local mixed SOCKS5/HTTP proxy on port 17890, and an optional system-proxy switch.
+- `scripts/package-macos.sh` builds an ad-hoc signed `MockMini.app` and `MockMini-0.2.0.pkg`.
 - Trojan over plaintext TCP (`tls: false`) and plaintext WebSocket; TLS stays the default.
 - Shadowsocks over WebSocket and/or system TLS (`network: ws`, `tls: true`).
 - With these, `trojan-raw-none`, `trojan-websocket-none`, `shadowsocks-raw-none` and
