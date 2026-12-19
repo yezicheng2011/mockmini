@@ -17,10 +17,16 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection: $model.selectedID) {
                 ForEach(model.nodes) { node in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(node.name).font(.headline)
-                        Text("\(node.type)  \(node.server):\(node.port)")
-                            .font(.caption)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(node.name).font(.headline)
+                            Text("\(node.type)  \(node.server):\(node.port)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(model.latencyLabel(for: node.id))
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     .tag(node.id)
@@ -32,18 +38,29 @@ struct ContentView: View {
                 Text("MockMini").font(.largeTitle.bold())
                 Text(model.status).foregroundStyle(.secondary)
                 HStack {
-                    Button(model.running ? "断开" : "连接") { model.toggle() }
+                    Button(model.blocked ? "恢复网络" : (model.running ? "断开" : "连接")) { model.toggle() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(model.selected == nil)
+                        .disabled(model.selected == nil && !model.running && !model.blocked)
                     Button("导入分享链接") { model.showImport = true }
+                    Button(model.testingLatency ? "测算中" : "延迟测算") { model.measureLatency() }
+                        .disabled(model.nodes.isEmpty || model.testingLatency)
                     Button("删除节点") { model.deleteSelected() }
-                        .disabled(model.selected == nil || model.running)
+                        .disabled(model.selected == nil || model.running || model.blocked)
                 }
                 Toggle("连接时设置系统代理", isOn: $model.useSystemProxy)
-                    .disabled(model.running)
+                    .disabled(model.running || model.blocked)
+                Toggle("意外断联时切断网络", isOn: $model.killSwitchEnabled)
+                    .disabled(model.running || model.blocked)
                 Text("本地混合代理：127.0.0.1:\(String(LocalProxy.port))，支持 SOCKS5 和 HTTP CONNECT。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                GroupBox("本次连接流量") {
+                    HStack(spacing: 24) {
+                        labeled("上传", "\(TrafficFormat.bytes(model.upload))  \(TrafficFormat.rate(model.uploadRate))")
+                        labeled("下载", "\(TrafficFormat.bytes(model.download))  \(TrafficFormat.rate(model.downloadRate))")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let node = model.selected {
                     GroupBox("当前节点") {
                         VStack(alignment: .leading, spacing: 6) {
@@ -117,9 +134,23 @@ final class ClientModel: ObservableObject {
     @Published var status = "未连接"
     @Published var showImport = false
     @Published var useSystemProxy = true
+    @Published var killSwitchEnabled = true
+    @Published var blocked = false
+    @Published var testingLatency = false
+    @Published var latencies: [String: Int?] = [:]
+    @Published var upload: UInt64 = 0
+    @Published var download: UInt64 = 0
+    @Published var uploadRate: UInt64 = 0
+    @Published var downloadRate: UInt64 = 0
 
     private let proxy = LocalProxy()
     private let storeURL: URL
+    private var trafficTimer: Timer?
+    private var healthTimer: Timer?
+    private var lastTraffic = (upload: UInt64(0), download: UInt64(0))
+    private var healthFailures = 0
+    private var killSwitchArmed = false
+    private var systemProxyApplied = false
 
     var selected: ProxyNode? { nodes.first(where: { $0.id == selectedID }) }
 
@@ -134,7 +165,39 @@ final class ClientModel: ObservableObject {
             selectedID = saved.first?.id
         }
         proxy.onStatus = { [weak self] text in
-            DispatchQueue.main.async { self?.status = text }
+            DispatchQueue.main.async {
+                guard let self, !self.blocked else { return }
+                if text.hasPrefix("本地代理失败") { self.status = text }
+            }
+        }
+        proxy.onFailure = { [weak self] message in
+            DispatchQueue.main.async { self?.trip(message) }
+        }
+    }
+
+    func latencyLabel(for id: String) -> String {
+        guard let value = latencies[id] else { return "—" }
+        guard let ms = value else { return "超时" }
+        return "\(ms) ms"
+    }
+
+    func measureLatency() {
+        guard !nodes.isEmpty, !testingLatency else { return }
+        testingLatency = true
+        let targets = nodes
+        let group = DispatchGroup()
+        for node in targets {
+            group.enter()
+            LatencyProbe.measure(host: node.server, port: node.port) { [weak self] ms in
+                DispatchQueue.main.async {
+                    self?.latencies[node.id] = ms
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            self?.testingLatency = false
+            self?.status = "延迟测算完成"
         }
     }
 
@@ -154,22 +217,107 @@ final class ClientModel: ObservableObject {
     }
 
     func toggle() {
-        if running {
-            proxy.stop()
-            if useSystemProxy { SystemProxy.disable() }
-            running = false
-            status = "未连接"
+        if running || blocked {
+            restoreNetwork()
             return
         }
         guard let node = selected else { return }
         do {
             try proxy.start(node: node)
-            if useSystemProxy { try SystemProxy.enable(port: LocalProxy.port) }
+            if useSystemProxy {
+                try SystemProxy.enable(port: LocalProxy.port)
+                systemProxyApplied = true
+            }
+            if killSwitchEnabled {
+                do {
+                    try KillSwitch.enable(server: node.server, port: node.port)
+                    killSwitchArmed = true
+                } catch {
+                    status = "已连接，但断线保护未启用：\(error.localizedDescription)"
+                }
+            }
             running = true
-            status = "已连接 \(node.name)，代理 127.0.0.1:\(LocalProxy.port)"
+            blocked = false
+            healthFailures = 0
+            startMonitors()
+            if !status.hasPrefix("已连接，但断线保护") {
+                status = "已连接 \(node.name)，代理 127.0.0.1:\(String(LocalProxy.port))"
+            }
         } catch {
             proxy.stop()
+            if systemProxyApplied { SystemProxy.disable(); systemProxyApplied = false }
             status = error.localizedDescription
+        }
+    }
+
+    private func trip(_ reason: String) {
+        guard running, !blocked else { return }
+        blocked = true
+        running = false
+        healthTimer?.invalidate()
+        healthTimer = nil
+        proxy.block()
+        status = "连接意外中断，已切断网络。\(reason)"
+    }
+
+    private func restoreNetwork() {
+        healthTimer?.invalidate()
+        healthTimer = nil
+        trafficTimer?.invalidate()
+        trafficTimer = nil
+        proxy.stop()
+        if killSwitchArmed {
+            KillSwitch.disable()
+            killSwitchArmed = false
+        }
+        if systemProxyApplied {
+            SystemProxy.disable()
+            systemProxyApplied = false
+        }
+        running = false
+        blocked = false
+        uploadRate = 0
+        downloadRate = 0
+        status = "未连接"
+    }
+
+    private func startMonitors() {
+        lastTraffic = proxy.traffic.snapshot()
+        trafficTimer?.invalidate()
+        trafficTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshTraffic()
+        }
+        healthTimer?.invalidate()
+        guard let node = selected, !node.isQUIC else { return }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.checkHealth(node)
+        }
+    }
+
+    private func refreshTraffic() {
+        let now = proxy.traffic.snapshot()
+        uploadRate = now.upload >= lastTraffic.upload ? now.upload - lastTraffic.upload : 0
+        downloadRate = now.download >= lastTraffic.download ? now.download - lastTraffic.download : 0
+        lastTraffic = now
+        upload = now.upload
+        download = now.download
+    }
+
+    private func checkHealth(_ node: ProxyNode) {
+        guard running, !blocked else { return }
+        LatencyProbe.measure(host: node.server, port: node.port, timeout: 3) { [weak self] ms in
+            DispatchQueue.main.async {
+                guard let self, self.running, !self.blocked else { return }
+                if ms == nil {
+                    self.healthFailures += 1
+                    if self.healthFailures >= 2 {
+                        self.trip("节点 \(node.server):\(node.port) 连续无法连通")
+                    }
+                } else {
+                    self.healthFailures = 0
+                    self.latencies[node.id] = ms
+                }
+            }
         }
     }
 

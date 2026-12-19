@@ -15,6 +15,7 @@ All notable changes to MockMini are recorded here. Versions follow
 
 ### Client
 - macOS app with node import, a local mixed SOCKS5/HTTP proxy on port 17890, and an optional system-proxy switch.
+- Node latency measurement, per-session upload/download totals and rates, and a kill switch that blocks traffic after an unexpected disconnect.
 - `scripts/package-macos.sh` builds an ad-hoc signed `MockMini.app` and `MockMini-0.2.0.pkg`.
 
 ### Protocols

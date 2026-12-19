@@ -21,7 +21,7 @@ fi
 xcrun swiftc -swift-version 5 -parse-as-library -O \
   -target "$target" -sdk "$sdk" \
   -framework SwiftUI -framework AppKit -framework Network -framework Security -framework CryptoKit \
-  Sources/VPN/*.swift Sources/Client/LocalProxy.swift Sources/Client/SystemProxy.swift Sources/Client/MockMiniApp.swift \
+  Sources/VPN/*.swift Sources/Client/*.swift \
   -o "$app/Contents/MacOS/MockMini"
 
 cp Sources/Client/Info.plist "$app/Contents/Info.plist"

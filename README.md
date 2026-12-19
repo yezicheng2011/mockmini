@@ -86,7 +86,7 @@ Protocol surface today:
 - **AnyTLS** and **Snell v3** over TLS or TCP. UDP for these two is not enabled yet.
 - **Hysteria2** and **TUIC v5** over QUIC.
 
-TLS certificates are always verified. There is no uTLS fingerprinting, Shadowsocks 2022 ChaCha, Snell UDP, SOCKS5 UDP ASSOCIATE, WireGuard or OpenVPN. The macOS client is a local mixed proxy on `127.0.0.1:17890`; it does not install a utun route. Throughput is still behind mature Clash/mihomo kernels.
+TLS certificates are always verified. There is no uTLS fingerprinting, Shadowsocks 2022 ChaCha, Snell UDP, SOCKS5 UDP ASSOCIATE, WireGuard or OpenVPN. The macOS client is a local mixed proxy on `127.0.0.1:17890`; it does not install a utun route. It can measure node latency, show session traffic, and engage a pf kill switch after an unexpected disconnect. The kill switch asks for administrator rights. Throughput is still behind mature Clash/mihomo kernels.
 
 ## macOS client and PKG
 

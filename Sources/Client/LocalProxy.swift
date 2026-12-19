@@ -10,11 +10,16 @@ final class LocalProxy {
     private var listener: NWListener?
     private var node: ProxyNode?
     private var sessions = [ObjectIdentifier: Relay]()
+    private var blocking = false
+    let traffic = TrafficMeter()
     var onStatus: ((String) -> Void)?
+    var onFailure: ((String) -> Void)?
 
     func start(node: ProxyNode) throws {
         try node.validate()
         stop()
+        blocking = false
+        traffic.reset()
         self.node = node
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
@@ -31,7 +36,9 @@ final class LocalProxy {
             case .ready:
                 self?.onStatus?("本地代理已启动 127.0.0.1:\(Self.port)")
             case .failed(let error):
-                self?.onStatus?("本地代理失败：\(error.localizedDescription)")
+                let message = "本地代理失败：\(error.localizedDescription)"
+                self?.onStatus?(message)
+                self?.onFailure?(message)
             default:
                 break
             }
@@ -46,11 +53,22 @@ final class LocalProxy {
         for relay in sessions.values { relay.close() }
         sessions.removeAll()
         node = nil
+        blocking = false
+    }
+
+    /// Drop every current flow and refuse new ones. The listener stays up so system proxy
+    /// settings still point at a closed door instead of falling back to a direct connection.
+    func block() {
+        queue.async {
+            self.blocking = true
+            for relay in self.sessions.values { relay.close() }
+            self.sessions.removeAll()
+        }
     }
 
     private func accept(_ connection: NWConnection) {
-        guard let node else { connection.cancel(); return }
-        let relay = Relay(client: connection, node: node, queue: queue)
+        guard let node, !blocking else { connection.cancel(); return }
+        let relay = Relay(client: connection, node: node, queue: queue, traffic: traffic)
         sessions[ObjectIdentifier(relay)] = relay
         relay.onClose = { [weak self, weak relay] in
             guard let relay else { return }
@@ -64,16 +82,18 @@ private final class Relay {
     private let client: NWConnection
     private let node: ProxyNode
     private let queue: DispatchQueue
+    private let traffic: TrafficMeter
     private var buffer = Data()
     private var proxy: ProxyConnection?
     private var handedOff = false
     private var socksGreetingDone = false
     var onClose: (() -> Void)?
 
-    init(client: NWConnection, node: ProxyNode, queue: DispatchQueue) {
+    init(client: NWConnection, node: ProxyNode, queue: DispatchQueue, traffic: TrafficMeter) {
         self.client = client
         self.node = node
         self.queue = queue
+        self.traffic = traffic
     }
 
     func start() {
@@ -197,7 +217,10 @@ private final class Relay {
                 let reply = ok ? "HTTP/1.1 200 Connection Established\r\n\r\n" : "HTTP/1.1 502 Bad Gateway\r\n\r\n"
                 self.client.send(content: Data(reply.utf8), completion: .contentProcessed { _ in
                     if ok {
-                        if !leftover.isEmpty { self.proxy?.send(leftover) }
+                        if !leftover.isEmpty {
+                            self.traffic.addUpload(leftover.count)
+                            self.proxy?.send(leftover)
+                        }
                         self.pumpClient()
                     } else {
                         self.close()
@@ -227,6 +250,7 @@ private final class Relay {
         dial(host: host, port: port) { [weak self] ok in
             guard let self else { return }
             if ok {
+                self.traffic.addUpload(outbound.count)
                 self.proxy?.send(outbound)
                 self.pumpClient()
             } else {
@@ -258,6 +282,7 @@ private final class Relay {
         connection.onReady = { completion(true) }
         connection.onError = { _ in completion(false) }
         connection.onData = { [weak self] data in
+            self?.traffic.addDownload(data.count)
             self?.client.send(content: data, completion: .contentProcessed { _ in })
         }
         connection.onClose = { [weak self] in self?.close() }
@@ -267,7 +292,10 @@ private final class Relay {
     private func pumpClient() {
         client.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self else { return }
-            if let data, !data.isEmpty { self.proxy?.send(data) }
+            if let data, !data.isEmpty {
+                self.traffic.addUpload(data.count)
+                self.proxy?.send(data)
+            }
             if done {
                 self.proxy?.finishWriting()
                 return
