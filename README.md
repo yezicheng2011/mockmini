@@ -1,14 +1,14 @@
 # MockMini
 
-**A small, auditable proxy core in C and Swift.** Shadowsocks AEAD, VMess, Trojan and
-VLESS over TCP, TLS or WebSocket, on top of a bounded userspace TCP/IP endpoint.
-3,001 lines, fuzzed, Apache-2.0.
+**A small, auditable proxy core in C and Swift.** Shadowsocks, VMess, Trojan, VLESS,
+SOCKS5, HTTP CONNECT, AnyTLS, Snell, Hysteria2 and TUIC, on top of a bounded userspace
+TCP/IP endpoint. Fuzzed, Apache-2.0.
 
 **Site:** https://mockmini.com/  
 **License:** Apache License 2.0 (`LICENSE`, `NOTICE`) · credit **daniel.ye (Ye Zicheng)**  
-**Releases:** see [`CHANGELOG.md`](CHANGELOG.md) — current version **0.1.0**
+**Releases:** see [`CHANGELOG.md`](CHANGELOG.md) — current version **0.2.0**
 
-- **Small enough to review.** The whole core is 3,001 lines of C and Swift.
+- **Small enough to review.** The packet engine and protocol core are original C and Swift.
   No vendored proxy kernel, no third-party TCP/IP stack, no Go runtime. It is
   **not** based on mihomo, Clash, sing-box, gVisor, or WireGuard.
 - **Tested hard.** A stateful, checksum-aware fuzzer (≈99% line coverage of the
@@ -18,8 +18,8 @@ VLESS over TCP, TLS or WebSocket, on top of a bounded userspace TCP/IP endpoint.
 
 | | |
 |---|---|
-| Protocols | Shadowsocks AEAD (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305), VMess (legacy + AEAD; AES-128-GCM / ChaCha20-Poly1305), Trojan (TCP and UDP), VLESS (TCP and UDP) |
-| Transports | TCP, TLS, WebSocket (RFC 6455) |
+| Protocols | Shadowsocks AEAD and 2022 AES-GCM, VMess, Trojan, VLESS, SOCKS5, HTTP CONNECT, AnyTLS, Snell v3, Hysteria2, TUIC v5 |
+| Transports | TCP, TLS, REALITY, WebSocket (RFC 6455), gRPC gun, QUIC |
 | Packet engine | IPv4/IPv6 TCP + UDP, fragment reassembly, up to 1024 flows; portable C |
 | Platforms | macOS 13+ (Network.framework, CryptoKit); packet engine builds anywhere |
 
@@ -42,7 +42,9 @@ wlp_remote_data(engine, flow, bytes, n);    // upstream -> client
 | Path | Role |
 |------|------|
 | `Sources/Packet/` | Bounded userspace IP→proxy endpoint (`wlp`) + macOS `utun` adapter |
-| `Sources/VPN/` | Shadowsocks AEAD, VMess, Trojan, VLESS, WebSocket framing, Network.framework transport |
+| `Sources/VPN/` | Proxy protocols, share-link parsing, WebSocket, gRPC and QUIC transports |
+| `Sources/Client/` | macOS client: node import, local SOCKS5/HTTP proxy, optional system proxy |
+| `scripts/package-macos.sh` | Builds `MockMini.app` and an ad-hoc signed installer PKG |
 | `Tests/packet_test.c`, `Tests/packet_fuzz.c` | Portable C engine tests and stateful fuzzer |
 | `Tests/ProtocolTests.swift` | Crypto/wire fixtures (requires Apple CryptoKit / macOS SDK) |
 
@@ -75,12 +77,27 @@ The packet engine is a **small TCP/UDP proxy endpoint**, not a general IP stack:
 | TCP options negotiated | **MSS + window scaling** (RFC 7323 receive side: client shift honoured up to 14, we echo shift 0; no SACK, timestamps, ECN) |
 | Unsupported | ICMP, PMTUD, IPv6 jumbograms, IPsec, TCP urgent |
 
-Protocol surface today: **Shadowsocks AEAD (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305)** over TCP, TLS, WebSocket or WebSocket+TLS (UDP stays on a UDP socket);
-**VMess** (legacy + AEAD; aes-128-gcm or chacha20-poly1305 body) over TCP or WebSocket, with
-optional TLS; **Trojan** (CONNECT and UDP ASSOCIATE) over TCP, TLS, WebSocket or WebSocket+TLS (TLS is the default; set `tls: false` for plaintext behind a TLS-terminating proxy or on loopback); **VLESS**
-(TCP and UDP, no flow control yet) over TCP, TLS or WebSocket+TLS. Whenever
-TLS is on, the server certificate is always verified; no uTLS fingerprinting, Reality or gRPC transport. Throughput and edge protocols are still behind mature Clash/mihomo
-kernels; that gap is expected while MockMini stays original and small.
+Protocol surface today:
+
+- **Shadowsocks AEAD** (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305) and **Shadowsocks 2022** (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`) over TCP, TLS or WebSocket. UDP stays on a UDP socket.
+- **VMess** (legacy + AEAD) over TCP, WebSocket or gRPC, with optional TLS.
+- **Trojan** and **VLESS** over TCP, TLS, REALITY, WebSocket or gRPC. VLESS supports `xtls-rprx-vision`.
+- **SOCKS5** and **HTTP CONNECT**, including username/password.
+- **AnyTLS** and **Snell v3** over TLS or TCP. UDP for these two is not enabled yet.
+- **Hysteria2** and **TUIC v5** over QUIC.
+
+TLS certificates are always verified. There is no uTLS fingerprinting, Shadowsocks 2022 ChaCha, Snell UDP, SOCKS5 UDP ASSOCIATE, WireGuard or OpenVPN. The macOS client is a local mixed proxy on `127.0.0.1:17890`; it does not install a utun route. It can measure node latency, show session traffic, and engage a pf kill switch after an unexpected disconnect. The kill switch asks for administrator rights. Throughput is still behind mature Clash/mihomo kernels.
+
+## macOS client and PKG
+
+```bash
+bash scripts/package-macos.sh
+# dist/MockMini.app and dist/MockMini-0.2.0.pkg
+```
+
+The app is ad-hoc signed (`codesign -s -`). On Apple Silicon that avoids the
+"已损坏" Gatekeeper failure. The package is not notarized, so opening it reports
+an unidentified developer ("不安全"). Right-click the PKG and choose Open.
 
 ## Embedding
 
@@ -96,7 +113,7 @@ as "pause reads and retry after the next input or tick".
 Add MockMini with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/yezicheng2011/mockmini.git", from: "0.1.0")
+.package(url: "https://github.com/yezicheng2011/mockmini.git", from: "0.2.0")
 // products: "MockMiniPacket" (C packet engine), "MockMiniVPN" (protocols and transports)
 ```
 

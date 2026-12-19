@@ -45,7 +45,7 @@ struct TransportPlan: Equatable {
         case systemTLS(serverName: String)
         case reality(serverName: String, publicKey: Data, shortId: Data)
     }
-    enum Framing: Equatable { case raw, webSocket(path: String, host: String) }
+    enum Framing: Equatable { case raw, webSocket(path: String, host: String), grpc(service: String, authority: String) }
 
     var dial: Dial
     var security: Security
@@ -74,7 +74,16 @@ struct TransportPlan: Equatable {
             security = .systemTLS(serverName: name)
         }
         var framing = Framing.raw
-        if (node.network ?? "tcp").lowercased() == "ws" {
+        let network = (node.network ?? "tcp").lowercased()
+        if network == "grpc" || network == "gun" {
+            let service = (node.serviceName?.isEmpty == false ? node.serviceName! : (node.wsPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? "GunService"))
+            let authority = node.wsHost?.isEmpty == false ? node.wsHost! : (node.serverName?.isEmpty == false ? node.serverName! : node.server)
+            guard !service.isEmpty, service.utf8.allSatisfy({ $0 > 32 && $0 < 127 }),
+                  authority.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else {
+                throw ProxyError.configuration("Invalid gRPC service name or authority")
+            }
+            framing = .grpc(service: service, authority: authority)
+        } else if network == "ws" {
             let path = node.wsPath?.isEmpty == false ? node.wsPath! : "/"
             let literal = node.server.contains(":") ? "[\(node.server)]" : node.server
             // Prefer an explicit Host header from the subscription. When absent, include

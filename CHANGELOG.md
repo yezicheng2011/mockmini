@@ -3,7 +3,22 @@
 All notable changes to MockMini are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); until 1.0.0, minor versions may change the API.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
+
+This release ships the proxy core and the macOS client together.
+
+### Protocols
+- Shadowsocks 2022 AES-128-GCM and AES-256-GCM, including UDP.
+- SOCKS5 and HTTP CONNECT clients, with optional username and password.
+- AnyTLS and Snell v3 TCP sessions.
+- Hysteria2 and TUIC v5 over QUIC.
+- gRPC gun transport for VMess, VLESS and Trojan.
+- Share-link and Clash proxy-list import for the protocols above.
+
+### Client
+- macOS app with node import, a local mixed SOCKS5/HTTP proxy on port 17890, and an optional system-proxy switch.
+- Node latency measurement, per-session upload/download totals and rates, and a kill switch that blocks traffic after an unexpected disconnect.
+- `scripts/package-macos.sh` builds an ad-hoc signed `MockMini.app` and `MockMini-0.2.0.pkg`.
 
 ### Protocols
 - Trojan over plaintext TCP (`tls: false`) and plaintext WebSocket; TLS stays the default.
@@ -95,4 +110,5 @@ First tagged release.
 See "Known limits (honest)" in the README: no SACK, timestamps, ECN, ICMP or PMTUD in the
 packet engine; no gRPC transport; no VLESS flow control.
 
+[0.2.0]: https://github.com/yezicheng2011/mockmini/releases/tag/v0.2.0
 [0.1.0]: https://github.com/yezicheng2011/mockmini/releases/tag/v0.1.0

@@ -125,6 +125,9 @@ final class NetworkByteTransport: ByteTransport {
                 let tls = NWProtocolTLS.Options()
                 sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, name)
                 sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+                if plan.framing.isGRPC {
+                    sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "h2")
+                }
                 // Explicit chain and hostname validation also covers IP endpoints with custom SNI.
                 sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
                     let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
@@ -294,7 +297,119 @@ enum TransportStack {
             // Upgrade budget sits inside the outer 28s dial window after TCP/TLS is ready.
             return try WebSocketByteTransport(base: transport, path: path, host: host, queue: queue,
                                               upgradeSeconds: 12)
+        case .grpc(let service, let authority):
+            return GRPCByteTransport(base: transport, service: service, authority: authority, queue: queue)
         }
+    }
+}
+
+extension TransportPlan.Framing {
+    var isGRPC: Bool {
+        if case .grpc = self { return true }
+        return false
+    }
+}
+
+/// HTTP/2 + gRPC gun wrapper. The inner proxy bytes travel as Hunk messages on one stream.
+final class GRPCByteTransport: ByteTransport {
+    var onReady: (() -> Void)?
+    var onData: ((Data) -> Void)?
+    var onError: ((Error) -> Void)?
+    var onClose: (() -> Void)?
+    private let base: ByteTransport
+    private let service: String
+    private let authority: String
+    private var parser = HTTP2.Parser()
+    private var decoder = HPACK.Decoder()
+    private var gun = GunWire.Decoder()
+    private var ready = false
+    private var closed = false
+    private var prefaceSent = false
+
+    init(base: ByteTransport, service: String, authority: String, queue: DispatchQueue) {
+        self.base = base
+        self.service = service
+        self.authority = authority
+        _ = queue
+        base.onReady = { [weak self] in self?.startHTTP2() }
+        base.onData = { [weak self] in self?.receive($0) }
+        base.onError = { [weak self] in self?.fail($0) }
+        base.onClose = { [weak self] in self?.finished() }
+    }
+
+    func start() { base.start() }
+    func send(_ data: Data) {
+        guard !closed, ready else { fail(ProxyError.closed); return }
+        do {
+            base.send(HTTP2.data(stream: 1, payload: try GunWire.encode(data), end: false))
+        } catch { fail(error) }
+    }
+    func finishWriting() {
+        base.send(HTTP2.data(stream: 1, payload: Data(), end: true))
+    }
+    func setReadEnabled(_ enabled: Bool) { base.setReadEnabled(enabled) }
+    func close() {
+        guard !closed else { return }
+        closed = true
+        base.close()
+    }
+
+    private func startHTTP2() {
+        guard !prefaceSent else { return }
+        prefaceSent = true
+        var out = HTTP2.preface
+        out.append(HTTP2.settings())
+        let path = "/\(service)/Tun"
+        out.append(HTTP2.headers(stream: 1, block: HPACK.encodeRequest(path: path, authority: authority)))
+        base.send(out)
+        // Gun servers may withhold response headers until the first DATA frame.
+        // The proxy handshake has to leave before those headers arrive.
+        ready = true
+        onReady?()
+    }
+
+    private func receive(_ data: Data) {
+        guard !closed else { return }
+        do {
+            for frame in try parser.receive(data) {
+                switch frame.type {
+                case 0x04 where frame.flags & 0x01 == 0:
+                    base.send(HTTP2.settingsAck())
+                case 0x01, 0x09:
+                    let headers = try decoder.headers(frame.payload)
+                    let status = headers.first(where: { $0.0 == ":status" })?.1
+                    if let status, status != "200" {
+                        throw ProxyError.dial("gRPC HTTP status \(status)")
+                    }
+                case 0x00:
+                    if frame.stream == 1 {
+                        for payload in try gun.receive(frame.payload) { onData?(payload) }
+                        if frame.payload.count > 0 {
+                            base.send(HTTP2.windowUpdate(stream: 0, increment: UInt32(frame.payload.count)))
+                            base.send(HTTP2.windowUpdate(stream: 1, increment: UInt32(frame.payload.count)))
+                        }
+                    }
+                case 0x07:
+                    throw ProxyError.dial("HTTP/2 GOAWAY")
+                case 0x03:
+                    finished(); return
+                default:
+                    break
+                }
+            }
+        } catch { fail(error) }
+    }
+
+    private func fail(_ error: Error) {
+        guard !closed else { return }
+        onError?(error)
+        close()
+    }
+
+    private func finished() {
+        guard !closed else { return }
+        close()
+        onClose?()
     }
 }
 
