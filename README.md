@@ -6,9 +6,9 @@ TCP/IP endpoint. Fuzzed, Apache-2.0.
 
 **Site:** https://mockmini.com/  
 **License:** Apache License 2.0 (`LICENSE`, `NOTICE`) · credit **daniel.ye (Ye Zicheng)**  
-**Releases:** see [`CHANGELOG.md`](CHANGELOG.md) — current version **0.1.0**
+**Releases:** see [`CHANGELOG.md`](CHANGELOG.md) — current version **0.2.0**
 
-- **Small enough to review.** The whole core is 3,001 lines of C and Swift.
+- **Small enough to review.** The packet engine and protocol core are original C and Swift.
   No vendored proxy kernel, no third-party TCP/IP stack, no Go runtime. It is
   **not** based on mihomo, Clash, sing-box, gVisor, or WireGuard.
 - **Tested hard.** A stateful, checksum-aware fuzzer (≈99% line coverage of the
@@ -113,7 +113,7 @@ as "pause reads and retry after the next input or tick".
 Add MockMini with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/yezicheng2011/mockmini.git", from: "0.1.0")
+.package(url: "https://github.com/yezicheng2011/mockmini.git", from: "0.2.0")
 // products: "MockMiniPacket" (C packet engine), "MockMiniVPN" (protocols and transports)
 ```
 

@@ -3,7 +3,9 @@
 All notable changes to MockMini are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); until 1.0.0, minor versions may change the API.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
+
+This release ships the proxy core and the macOS client together.
 
 ### Protocols
 - Shadowsocks 2022 AES-128-GCM and AES-256-GCM, including UDP.
@@ -108,4 +110,5 @@ First tagged release.
 See "Known limits (honest)" in the README: no SACK, timestamps, ECN, ICMP or PMTUD in the
 packet engine; no gRPC transport; no VLESS flow control.
 
+[0.2.0]: https://github.com/yezicheng2011/mockmini/releases/tag/v0.2.0
 [0.1.0]: https://github.com/yezicheng2011/mockmini/releases/tag/v0.1.0
